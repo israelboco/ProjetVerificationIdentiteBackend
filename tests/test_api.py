@@ -24,6 +24,7 @@ def test_api():
             
             if response.status_code == 200:
                 print("✅ OCR Success!")
+                print(f"Data: {result['data']}")
                 print(f"Document Type: {result['data']['document_type']}")
                 print(f"Cleaned Text: {result['data']['cleaned_text'][:100]}...")
                 print(f"Structured Data: {json.dumps(result['data']['structured_data'], indent=2)}")

@@ -1,3 +1,4 @@
+from pathlib import Path
 import easyocr
 import cv2
 import numpy as np
@@ -23,12 +24,12 @@ class OCRProcessor:
         self.reader = easyocr.Reader(languages)
         self.document_patterns = {
             'CNI_BIOMETRIQUE': {
-                'keywords': ['république du bénin', 'carte nationale d\'identité', 'cni biométrique', 'npi'],
+                'keywords': ['république du bénin', "carte nationale d'identité", 'cni biométrique', 'npi'],
                 'fields': ['nom', 'prénoms', 'date_naissance', 'lieu_naissance', 'sexe', 'npi', 'adresse', 'nationalité', 'date_delivrance', 'date_expiration']
             },
             'CIP': {
-                'keywords': ['certificat d\'identification', 'cip', 'cipr', 'document transitoire'],
-                'fields': ['nom', 'prénoms', 'sexe', 'date_naissance', 'nationalité', 'adresse', 'date_delivrance', 'validité']
+                'keywords': ["certificat d'identification", 'cip', 'cipr', 'document transitoire'],
+                'fields': ['nom', 'prénoms', 'sexe', 'date_naissance', 'nationalité', 'adresse', 'validité']
             },
             'RAVIP': {
                 'keywords': ['ravip', 'recensement administratif', 'fiche biométrique', 'enrôlement'],
@@ -39,6 +40,19 @@ class OCRProcessor:
                 'fields': ['nom', 'prénoms', 'date_naissance', 'lieu_naissance', 'sexe', 'nationalité', 'numero_passeport', 'date_delivrance', 'date_expiration']
             }
         }
+        # Cleanup configuration: toggle cleanup after each processed image
+        # - cleanup_debug_files: if True, remove debug/variant/diagnostic files after processing
+        # - cleanup_patterns: glob patterns to remove
+        # - keep_last: keep the most recent N files per pattern (0 = delete all)
+        self.cleanup_debug_files = True
+        self.cleanup_patterns = [
+            "debug_*.png",
+            "variant_*_*.png",
+            "variant_*.png",
+            "diagnostic*.png",
+            "ocr_*.log"
+        ]
+        self.keep_last = 0
     
     def extract_text_from_image(self, image_data: bytes) -> Tuple[Optional[Dict], Optional[str]]:
         """Extrait le texte d'une image de document d'identité"""
@@ -79,6 +93,8 @@ class OCRProcessor:
                 structured_data = self._extract_structured_data(cleaned_text, document_type)
 
             # Post-traitement (corrections spécifiques par champ)
+            # Try to refine structured data using raw/cleaned text and label proximity (pass OCR tokens)
+            structured_data = self._refine_structured_data(structured_data, raw_text, results)
             structured_data = self._postprocess_structured_data(structured_data)
             
             extracted_data = {
@@ -97,7 +113,14 @@ class OCRProcessor:
             }
             # also include which preprocessing variant succeeded
             extracted_data['chosen_variant'] = chosen_variant
-            
+
+            # Cleanup debug/variant files if requested (best-effort; failures are logged)
+            if getattr(self, "cleanup_debug_files", False):
+                try:
+                    self._cleanup_debug_files()
+                except Exception as e:
+                    logger.warning(f"Cleanup failed: {e}")
+                        
             return extracted_data, None
             
         except Exception as e:
@@ -487,7 +510,7 @@ class OCRProcessor:
                 except Exception:
                     continue
             # fallback: try to extract dd mm yyyy with regex
-            m = re.search(r'(\d{2})[\/- ](\d{2})[\/- ](\d{4})', s)
+            m = re.search(r'(\d{2})[\/\-\s](\d{2})[\/\-\s](\d{4})', s)
             if m:
                 try:
                     dt = datetime.strptime(m.group(0), '%d/%m/%Y')
@@ -700,6 +723,386 @@ class OCRProcessor:
                 extracted[field] = None
         
         return extracted
+
+    def _refine_structured_data(self, structured: Dict, raw_text: str, ocr_results: Optional[List[Tuple[List[Tuple[int,int]], str, float]]] = None) -> Dict:
+        """Refine fields using label-aware parsing on raw_text and heuristics.
+        Fixes common issues: concatenated phone numbers with NPI, mis-assigned place/date, split Nom/Prénoms.
+        """
+        text = raw_text or ""
+        txt = text.replace('\n', ' ').replace('\r', ' ')
+
+        # Helper: find label value after a label token in raw text (fallback)
+        def find_after(label_variants):
+            for lab in label_variants:
+                m = re.search(rf"{re.escape(lab)}\s*[:\-]?\s*([A-Z0-9ÀÂÄÉÈÊËÎÏÔÖÙÛÜÇ\w\s\'\-\+\.,]+)", txt, re.IGNORECASE)
+                if m:
+                    return m.group(1).strip()
+            return None
+
+        # Build OCR token index if available for bbox-proximity extraction
+        tokens = []
+        if ocr_results:
+            for bbox, text, conf in ocr_results:
+                try:
+                    if isinstance(bbox, list) and len(bbox) >= 2 and isinstance(bbox[0], (list, tuple)):
+                        xs = [int(pt[0]) for pt in bbox]
+                        ys = [int(pt[1]) for pt in bbox]
+                        x0, x1 = min(xs), max(xs)
+                        y0, y1 = min(ys), max(ys)
+                    else:
+                        x0, y0 = bbox[0]
+                        x1, y1 = bbox[2]
+                except Exception:
+                    try:
+                        x0, y0, x1, y1 = bbox
+                    except Exception:
+                        continue
+                cx = (x0 + x1) // 2
+                cy = (y0 + y1) // 2
+                tokens.append({'box': (x0, y0, x1, y1), 'cx': cx, 'cy': cy, 'text': text.strip(), 'conf': conf})
+
+        # small blacklist of label-like tokens that should not be appended as place names
+        blacklist = set([
+            'TITULAIRE', 'TITULAIRE:', 'NOM', 'PRENOM', 'PRENOMS', 'DATE', 'DATE:',
+            'NUMERO', 'NUMÉRO', 'N°', 'NPI', 'NATIONALITE', 'NATIONALITÉ', 'ADRESSE', 'TEL', 'TÉL'
+        ])
+
+        # Helper: truncate at whole-word stop tokens
+        def truncate_at_stops(value: str, stops: List[str]) -> str:
+            if not value:
+                return value
+            for s in stops:
+                m = re.search(r"\b" + re.escape(s) + r"\b", value, flags=re.I)
+                if m:
+                    return value[:m.start()].strip()
+            return value.strip()
+
+        out = dict(structured) if structured else {}
+
+        # NPI: prefer label extraction; keep digits, prefer sequences of 8+ digits
+        npi_val = out.get('npi') or None
+        npi_label = find_after(['numéro personnel d\'identification', 'numéro personnel d identification', 'numéro personnel', 'npi', 'numéro', 'numero'])
+        if npi_label:
+            # extract longest contiguous digits substring
+            digits = re.findall(r"\d{6,}", npi_label.replace(' ', ''))
+            if digits:
+                out['npi'] = digits[0]
+        elif npi_val:
+            # sanitize existing: remove non-digits, remove leading country code if phone-like
+            clean = re.sub(r'[^0-9]', '', npi_val)
+            # sometimes phone and npi concatenated; prefer the longer all-digit group
+            groups = re.findall(r'(\d{6,})', clean)
+            if groups:
+                out['npi'] = groups[0]
+            else:
+                out['npi'] = clean
+
+        # small helper to clean label tokens from captured values
+        def clean_label_value(s: str) -> str:
+            if not s:
+                return s
+            s = s.strip()
+            # remove common label words that may be part of the capture
+            s = re.sub(r'(?i)\b(prénom|prénoms|prénom\(s\)|nom|numéro|npi|numéro personnel|numéro personnel d\'identification|numero|telephone|téléphone|tel|adresse)\b[:\s\-]*', '', s)
+            # remove stray colons, slashes and multiple spaces
+            s = re.sub(r'[:\-/]+', ' ', s)
+            s = re.sub(r'\s+', ' ', s).strip()
+            return s
+
+        # Nom / Prenoms: try to parse 'Nom : <LAST>' and 'Prénom(s) : <FIRSTS>'
+        nom_label = find_after(['nom', 'nom :', 'nom:'])
+        prenoms_label = find_after(['prénom', 'prénoms', "prénom(s)", 'prénom(s)'])
+        # if both found, prefer label values (cleaned)
+        if nom_label:
+            cleaned = clean_label_value(nom_label)
+            out['nom'] = cleaned
+        if prenoms_label:
+            cleaned = clean_label_value(prenoms_label)
+            out['prenoms'] = cleaned
+
+        # If prenoms missing but structured had same as nom, try split: if nom contains multiple words, assume last is given name
+        if not out.get('prenoms') and out.get('nom'):
+            parts = out['nom'].split()
+            if len(parts) >= 2:
+                # heuristic: if all caps or contains accented uppercase, assume format 'NOM PRENOMS' and split
+                if out['nom'].upper() == out['nom'] or any(ch.isupper() for ch in out['nom']):
+                    out['prenoms'] = ' '.join(parts[1:])
+                    out['nom'] = parts[0]
+
+        # Lieu de naissance: capture place if present
+        # Lieu de naissance: prefer bbox-proximity extraction if tokens available
+        def find_label_token(label_variants):
+            if not tokens:
+                return None
+            for tok in tokens:
+                t_l = tok['text'].lower()
+                for lab in label_variants:
+                    if re.search(r"\b" + re.escape(lab) + r"\b", t_l, flags=re.I):
+                        return tok
+            return None
+
+        def get_value_near_label(label_variants, direction='right', max_dx=300, max_dy=60):
+            # direction: 'right' or 'below'
+            lab_tok = find_label_token(label_variants)
+            if not lab_tok:
+                return None
+            # find nearby tokens
+            if direction == 'right':
+                cand = [u for u in tokens if u['cx'] > lab_tok['cx'] and abs(u['cy'] - lab_tok['cy']) < max_dy and (u['cx'] - lab_tok['cx']) < max_dx]
+            else:
+                cand = [u for u in tokens if u['cy'] > lab_tok['cy'] and abs(u['cx'] - lab_tok['cx']) < max_dx and (u['cy'] - lab_tok['cy']) < (max_dy*3)]
+            if cand:
+                best = max(cand, key=lambda x: x.get('conf', 0))
+                return best['text']
+            # same label token may contain 'Label: value'
+            m = re.search(r"[:\-]\s*(.+)$", lab_tok['text'])
+            if m:
+                return m.group(1).strip()
+            return None
+
+        def assemble_adjacent_text(label_variants, direction='right', max_items=6, max_dx=600, max_dy=80):
+            lab_tok = find_label_token(label_variants)
+            if not lab_tok or not tokens:
+                return None
+            # collect tokens in reading order to the right/below
+            if direction == 'right':
+                # prefer tokens to the right on roughly the same line, but skip phone-like tokens
+                def is_phone_like(s):
+                    if s is None:
+                        return False
+                    s2 = re.sub(r"\D", "", s)
+                    return len(s2) >= 8 or '+' in s
+
+                seq_candidates = [u for u in tokens if u['cx'] >= lab_tok['cx'] and abs(u['cy'] - lab_tok['cy']) < max_dy*2]
+                # exclude tokens that look like phone numbers or match already-detected tel
+                tel_val = structured.get('tel')
+                seq = sorted([u for u in seq_candidates if not is_phone_like(u.get('text')) and (not tel_val or u.get('text').strip() not in tel_val)], key=lambda x: (x['cy'], x['cx']))
+            else:
+                seq = sorted([u for u in tokens if u['cy'] >= lab_tok['cy'] and abs(u['cx'] - lab_tok['cx']) < max_dx], key=lambda x: (x['cy'], x['cx']))
+            if not seq:
+                return None
+            # take up to max_items tokens after the label token
+            out_tokens = []
+            started = False
+            for u in seq:
+                if not started and (u['cx'] == lab_tok['cx'] and u['cy'] == lab_tok['cy']):
+                    started = True
+                    continue
+                # accept first max_items tokens not equal to label
+                if len(out_tokens) >= max_items:
+                    break
+                # skip tokens that are clearly dates or phone numbers
+                if re.search(r"\d{1,2}\s+(?:janvier|février|fevrier|mars|avril|mai|juin|juillet|août|aout|septembre|octobre|novembre|décembre|decembre)\b", u['text'], flags=re.I):
+                    break
+                if re.search(r"[0-9]{4}|\d{2}[\-/]\d{2}[\-/]\d{4}", u['text']):
+                    break
+                if re.search(r"\+?\d{6,}", u['text']):
+                    break
+                # allow address-specific tokens (Com., Comm., Qt., Lieu) to be included, but stop on stronger labels
+                if re.search(r"\b(?:nationalité|nationalite|tel|tél|telephone|numéro|numero|date|n°|passeport|autorité)\b", u['text'], flags=re.I):
+                    break
+                # include typical separators like 'Com.', 'Comm.', 'Qt.', 'Lieu', ':' as part of address
+                out_tokens.append(u['text'])
+            if not out_tokens:
+                return None
+            return ' '.join(out_tokens).strip()
+
+        def assemble_adjacent_digits(label_variants, direction='right', max_items=6):
+            lab_tok = find_label_token(label_variants)
+            if not lab_tok or not tokens:
+                return None
+            cand = [u for u in tokens if (u['cx'] > lab_tok['cx'] and abs(u['cy'] - lab_tok['cy']) < 80) or (u['cy'] > lab_tok['cy'] and abs(u['cx'] - lab_tok['cx']) < 120)]
+            cand = sorted(cand, key=lambda x: (x['cy'], x['cx']))
+            digits = ''
+            for u in cand[:max_items]:
+                d = re.sub(r'[^0-9+]', '', u['text'])
+                if not d:
+                    continue
+                digits += d
+                if len(digits) >= 8:
+                    break
+            return digits if digits else None
+
+        lieu_val = None
+        # try proximity first but require explicit 'lieu de naissance' to avoid misassigning address
+        lieu_val = get_value_near_label(['lieu de naissance', 'lieu naissance'])
+        if not lieu_val:
+            lieu_val = find_after(['lieu de naissance', 'lieu naissance'])
+        if lieu_val:
+            cleaned_lieu = clean_label_value(lieu_val)
+            stops = ['nationalité','nationalite','numéro','numero','adresse','téléphone','telephone','tel']
+            cleaned_lieu = truncate_at_stops(cleaned_lieu, stops)
+            cleaned_lieu = re.sub(r'\+?\d[\d\s\-]{5,}$', '', cleaned_lieu).strip()
+            cleaned_lieu = re.sub(r'\s+', ' ', cleaned_lieu).strip()
+            # If cleaned_lieu looks truncated (e.g. 'Com' or very short), try to append adjacent tokens
+            try:
+                lab_tok = find_label_token(['lieu de naissance', 'lieu naissance'])
+                if lab_tok and (len(cleaned_lieu) <= 4 or re.match(r'^com\.?$', cleaned_lieu, flags=re.I)):
+                    # look for nearest alphabetic tokens to the right or below (wider tolerances)
+                    neigh = [u for u in tokens if u is not lab_tok]
+                    right_cands = [u for u in neigh if u['cx'] > lab_tok['cx'] and abs(u['cy'] - lab_tok['cy']) < 120 and (u['cx'] - lab_tok['cx']) < 600]
+                    below_cands = [u for u in neigh if u['cy'] > lab_tok['cy'] and abs(u['cx'] - lab_tok['cx']) < 300 and (u['cy'] - lab_tok['cy']) < 240]
+                    combined = []
+                    # pick up to 2 alphabetic tokens (avoid dates/numbers)
+                    # small blacklist of label-like tokens that should not be appended as place names
+                    blacklist = set(['TITULAIRE', 'TITULAIRE:', 'NOM', 'PRENOM', 'PRENOMS', 'DATE', 'DATE:', 'NUMERO', 'NUMÉRO', 'N°', 'NPI', 'NATIONALITE', 'NATIONALITÉ'])
+                    for cands in (right_cands, below_cands):
+                        if not cands:
+                            continue
+                        for c in sorted(cands, key=lambda z: (z['cy'], z['cx'])):
+                            ct = c['text'].strip()
+                            # skip tokens that are labels or contain colons (likely 'Date de naissance :')
+                            if ':' in ct or re.search(r"\b(date|naissance|nom|pr[eé]nom|nationalit|tel|adresse|num[eé]ro|n°)\b", ct, flags=re.I):
+                                continue
+                            letters = len(re.findall(r"[A-Za-zÀ-ÿ]", ct))
+                            digits = len(re.findall(r"[0-9]", ct))
+                            compact = re.sub(r'\W', '', ct)
+                            # require alphabetic-heavy token, avoid dates/years
+                            if letters >= 2 and digits == 0 and len(compact) >= 3:
+                                if ct.strip().upper() in blacklist:
+                                    continue
+                                combined.append(ct)
+                                if len(combined) >= 2:
+                                    break
+                        if combined:
+                            break
+                    if combined:
+                        cleaned_lieu = (cleaned_lieu + ' ' + ' '.join(combined)).strip()
+            except Exception:
+                pass
+
+            out['lieu_naissance'] = cleaned_lieu
+
+    # Nationalité: prefer proximity and strict alphabetic short token
+        nat_val = None
+        nat_val = get_value_near_label(['nationalité', 'nationalite', 'nationality'])
+        if not nat_val:
+            nat_val = find_after(['nationalité', 'nationalite', 'nationality'])
+        if nat_val:
+            cand = clean_label_value(nat_val)
+            words = [w for w in re.split(r'\s+', cand) if re.search(r"[A-Za-zÀ-ÿ]", w)]
+            cand_short = ' '.join(words[:3]).strip()
+            # accept only if mostly alphabetic
+            if re.match(r"^[A-Za-zÀ-ÿ\s\-]{2,60}$", cand_short):
+                # remove trailing small French prepositions/artifacts aggressively
+                cand_short = re.sub(r"(\b(?:de|du|la|le|des|d'|de la|de l')\b\s*)+$", '', cand_short, flags=re.I).strip()
+                if cand_short and len(cand_short) >= 2:
+                    out['nationalité'] = cand_short
+
+        # Téléphone: prefer explicit +229 near 'tel' label, otherwise assemble adjacent digit tokens near Tel label
+        tel_val = None
+        tel_val = assemble_adjacent_digits(['téléphone','telephone','tel','numéro de téléphone','numero de telephone'])
+        if not tel_val:
+            # fallback global search for +229
+            m = re.search(r'(\+\s?229[\s\-]?\d{6,12})', txt)
+            if m:
+                tel_val = re.sub(r'\s+', '', m.group(1))
+        if not tel_val:
+            # fallback: first 8-12 digit sequence not equal to npi
+            m2 = re.search(r'\b(\d{8,12})\b', txt)
+            if m2:
+                cand = m2.group(1)
+                if not out.get('npi') or cand != out.get('npi'):
+                    tel_val = cand
+        if tel_val:
+            candidate_tel = re.sub(r'[^0-9+]', '', tel_val)
+            # prefer full numbers of reasonable length
+            digits_only = re.sub(r'[^0-9]', '', candidate_tel)
+            if len(digits_only) >= 8:
+                # If number is 8 digits and looks local, try to add +229 when document is Benin or raw text contains +229
+                if len(digits_only) == 8 and not candidate_tel.startswith('+'):
+                    if re.search(r'\+?229', txt) or re.search(r'benin', txt, flags=re.I) or (out.get('nationalité') and re.search(r'benin', out.get('nationalité'), flags=re.I)):
+                        out['tel'] = '+229' + digits_only
+                    else:
+                        out['tel'] = candidate_tel
+                else:
+                    out['tel'] = candidate_tel
+
+        # Adresse: assemble multiple adjacent tokens after 'Adresse' label for a fuller address
+        addr_val = None
+        addr_val = assemble_adjacent_text(['adresse', 'address', 'domicile'], direction='right', max_items=8)
+        if not addr_val:
+            addr_val = find_after(['adresse', 'address', 'domicile'])
+        if addr_val:
+            addr = clean_label_value(addr_val)
+            addr = truncate_at_stops(addr, ['tel', 'tél', 'telephone', 'nationalité', 'nationalite', 'date', 'n°', 'numéro', 'numero'])
+            out['adresse'] = re.sub(r'\s+', ' ', addr).strip()
+
+        # Attempt to extract finer place parts: arrondissement, quartier, ville/commune
+        # Expanded gazetteer of Benin communes/cities (non-exhaustive)
+        gazetteer = [
+            'COTONOU','PORTO-NOVO','PARAKOU','ABOMEY','BOHICON','DASSA-ZOUME','NIKKI','KANDI','OUIDAH','SAVALOU',
+            'BASSILA','COME','GANVIE','OUEGBO','POKOU','SOKODE','COVE','SEGBE','SAVASSE','KETOU'
+        ]
+        # Normalize tokens for matching
+        def find_gazetteer_nearby():
+            if not tokens:
+                return None
+            for tok in sorted(tokens, key=lambda x: (x['cy'], x['cx'])):
+                rawtok = tok['text'].strip()
+                txtt = re.sub(r'[^A-Za-zÀ-ÿ\-]', '', rawtok).upper()
+                # prefer all-caps tokens and reasonably long tokens
+                for city in gazetteer:
+                    if len(txtt) >= 4 and (txtt == city or city.replace('-', ' ') in txtt or (txtt.isupper() and difflib.SequenceMatcher(None, city, txtt).ratio() > 0.85)):
+                        return city
+            # fallback: search raw text
+            for city in gazetteer:
+                if re.search(r"\b" + re.escape(city.split('-')[0]) + r"\b", txt, flags=re.I):
+                    return city
+            return None
+
+        found_city = find_gazetteer_nearby()
+        if found_city:
+            # append city to adresse if available, otherwise set ville temporarily
+            if out.get('adresse'):
+                out['adresse'] = out['adresse'] + ', ' + found_city
+            else:
+                out['adresse'] = found_city
+
+        # Try to extract quartier/arrondissement heuristically from address tokens
+        if out.get('adresse') and tokens:
+            # look for tokens like 'Qt', 'Quartier', 'Arr', 'Arrondissement'
+            qtok = None
+            for u in tokens:
+                if re.search(r"\b(qt|quartier|arr|arrondiss|arrondissement)\b", u['text'], flags=re.I):
+                    # next token may be the name
+                    qtok = u
+                    break
+            if qtok:
+                # find neighbor to the right or below
+                neigh = [u for u in tokens if u['cx'] > qtok['cx'] and abs(u['cy'] - qtok['cy']) < 120]
+                if not neigh:
+                    neigh = [u for u in tokens if u['cy'] > qtok['cy'] and abs(u['cx'] - qtok['cx']) < 200]
+                if neigh:
+                    name = neigh[0]['text']
+                    qname = re.sub(r'[^A-Za-zÀ-ÿ\s\-]', '', name).strip()
+                    if qname.strip().upper() not in blacklist and len(qname) > 1:
+                        # append quartier into adresse (do not keep as top-level)
+                        if out.get('adresse'):
+                            out['adresse'] = out['adresse'] + ', ' + qname
+                        else:
+                            out['adresse'] = qname
+
+        # Date de naissance: look for textual month names (e.g., '01 mars 1999') near 'date de naissance' label
+        dob_label = find_after(['date de naissance', 'date naissance', 'naissance', 'dob'])
+        if dob_label:
+            # normalize common french month names to numeric
+            months = {
+                'janvier':'01','fevrier':'02','février':'02','mars':'03','avril':'04','mai':'05','juin':'06',
+                'juillet':'07','aout':'08','août':'08','septembre':'09','octobre':'10','novembre':'11','decembre':'12','décembre':'12'
+            }
+            m = re.search(r'(\d{1,2})\s+([A-Za-zéûàô]+)\s+(\d{4})', dob_label, re.IGNORECASE)
+            if m:
+                d, mon, y = m.group(1), m.group(2).lower(), m.group(3)
+                monn = months.get(mon, None)
+                if monn:
+                    try:
+                        dd = int(d)
+                        out['date_naissance'] = f"{int(y):04d}-{int(monn):02d}-{dd:02d}"
+                    except Exception:
+                        out['date_naissance'] = f"{d} {mon} {y}"
+
+        return out
     
     def validate_extracted_data(self, data: Dict) -> Dict:
         """Valide les données extraites"""
@@ -744,3 +1147,30 @@ class OCRProcessor:
             validation_result['is_valid'] = validation_result['score'] >= 0.7  # 70% des champs requis
         
         return validation_result
+
+    def _cleanup_debug_files(self, patterns: Optional[List[str]] = None, keep_last: Optional[int] = None, dry_run: bool = False):
+        """Remove debug/variant/diagnostic files created during OCR processing.
+        - patterns: list of glob patterns (defaults to self.cleanup_patterns)
+        - keep_last: number of newest files to keep per pattern (defaults to self.keep_last)
+        - dry_run: if True, only logs which files would be removed
+        """
+        patterns = patterns or getattr(self, "cleanup_patterns", [])
+        keep_last = self.keep_last if keep_last is None else keep_last
+        base = Path.cwd()
+        for pat in patterns:
+            try:
+                files = sorted([p for p in base.glob(pat) if p.is_file()], key=lambda p: p.stat().st_mtime, reverse=True)
+                # keep the N most recent files
+                to_remove = files[keep_last:] if keep_last and keep_last > 0 else files
+                for f in to_remove:
+                    try:
+                        if dry_run:
+                            logger.info(f"[cleanup dry-run] would remove {f.name}")
+                        else:
+                            f.unlink()
+
+                            logger.info(f"Removed debug file {f.name}")
+                    except Exception as e:
+                        logger.warning(f"Failed to remove {f}: {e}")
+            except Exception as e:
+                logger.warning(f"Failed scanning pattern {pat}: {e}")
